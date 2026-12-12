@@ -1,4 +1,5 @@
 using System.Collections;
+using System.Collections.Generic;
 using TMPro;
 using UnityEngine;
 using UnityEngine.EventSystems;
@@ -6,13 +7,16 @@ using UnityEngine.SceneManagement;
 using UnityEngine.UI;
 
 /// <summary>
-/// Runs the whole game: title screen, the three levels, the heart health bar,
-/// game over and victory. It creates itself automatically when a scene with a
-/// "Player"-tagged object loads, so nothing has to be wired up in the scene.
+/// Runs the whole game: the menu, Story (three levels), Endless (unlocked by
+/// finishing Story), the heart health bar, game over and victory. It creates
+/// itself when a scene with a "Player"-tagged object loads, so nothing has to be
+/// wired up in the scene.
 /// </summary>
 public class LevelManager : MonoBehaviour
 {
-    public enum State { Title, Intro, Playing, LevelClear, GameOver, Victory }
+    public enum State { Menu, Intro, Playing, LevelClear, GameOver, Victory }
+    public enum Mode { Story, Endless }
+    enum StartRequest { Menu, Story, Endless }
 
     [System.Serializable]
     public class LevelSettings
@@ -38,8 +42,26 @@ public class LevelManager : MonoBehaviour
         public bool barrierLevel;
     }
 
+    [System.Serializable]
+    public class EndlessSky
+    {
+        [Tooltip("Parallax layers Resources/Hayu/<name>_0, _1, ...")]
+        public string parallax;
+        public float[] parallaxSpeeds;
+        [Tooltip("Cloud wall that rises up the screen when changing to this sky.")]
+        public string wipe;
+    }
+
     public static LevelManager Instance { get; private set; }
-    static bool skipTitleOnLoad;
+    static StartRequest pendingStart = StartRequest.Menu;
+
+#if UNITY_EDITOR
+    [Tooltip("Editor only: Endless is unlocked without finishing Story, so it can be tested.")]
+    public static bool unlockEndlessInEditor = true;
+#endif
+
+    const string EndlessUnlockedKey = "HayuEndlessUnlocked";
+    const string EndlessBestKey = "HayuEndlessBest";
 
     public LevelSettings[] levels =
     {
@@ -48,14 +70,28 @@ public class LevelManager : MonoBehaviour
         new LevelSettings { title = "LEVEL 3", banner = "banner_level3", subtitle = "catch gold swords - SPACE to throw", spawnInterval = 1.7f, swordSpeed = 8f, diagonalChance = 0.35f, parallax = "sky3", parallaxSpeeds = new[] { 0f, 0.15f, 0.5f, 1.2f, 2.4f }, barrierLevel = true },
     };
 
-    [Tooltip("Mend one crack of the heart after clearing a level.")]
+    [Header("Endless")]
+    [Tooltip("Skies Endless cycles through, in order.")]
+    public EndlessSky[] endlessSkies =
+    {
+        new EndlessSky { parallax = "endless_day", parallaxSpeeds = new[] { 0f, 0.3f, 1.1f, 2.6f }, wipe = "wipe_day" },
+        new EndlessSky { parallax = "endless_dusk", parallaxSpeeds = new[] { 0f, 0.25f, 0.9f, 2.4f }, wipe = "wipe_dusk" },
+        new EndlessSky { parallax = "endless_night", parallaxSpeeds = new[] { 0f, 0.03f, 0.8f, 2.2f }, wipe = "wipe_night" },
+    };
+    [Tooltip("Swords to dodge before the sky changes and the pace picks up.")]
+    public int swordsPerSky = 25;
+    public float skyChangeSeconds = 2.6f;
+
+    [Header("General")]
+    [Tooltip("Mend one crack of the heart after clearing a level (and on each Endless sky change).")]
     public bool healBetweenLevels = true;
     public int barrierHealth = 10;
     public float invulnerableTime = 1.2f;
 
     public State CurrentState { get; private set; }
+    public Mode CurrentMode { get; private set; }
     public int LevelIndex { get; private set; }
-    public LevelSettings Level => levels[LevelIndex];
+    public LevelSettings Level => CurrentMode == Mode.Endless ? endlessLevel : levels[LevelIndex];
     public int Damage { get; private set; }
     public int MaxHits => heartSprites.Length - 1;
     public int Ammo { get; private set; }
@@ -63,6 +99,17 @@ public class LevelManager : MonoBehaviour
     public int TotalDodged { get; private set; }
     public bool Paused { get; private set; }
     public bool CanShoot => CurrentState == State.Playing && !Paused && Level.barrierLevel && barrier != null && !barrier.IsBroken;
+
+    public static bool EndlessUnlocked
+    {
+        get
+        {
+#if UNITY_EDITOR
+            if (unlockEndlessInEditor) return true;
+#endif
+            return PlayerPrefs.GetInt(EndlessUnlockedKey, 0) == 1;
+        }
+    }
 
     // Scene references
     Player player;
@@ -73,11 +120,20 @@ public class LevelManager : MonoBehaviour
     Vector3 camStartPos;
     Camera cam;
     Vector3 camBaseLocalPos;
+    GameManager startScreen;
+    bool booted;
+
+    // Endless
+    readonly LevelSettings endlessLevel = new LevelSettings { title = "ENDLESS", banner = "banner_endless", swordCount = int.MaxValue };
+    int endlessStage;
+    int endlessSkyIndex;
+    int dodgedThisSky;
+    bool changingSky;
 
     // Art
     Sprite[] heartSprites;
-    Sprite goalHeartSprite, startSprite, gameOverSprite, pickupSprite;
-    Sprite clearBanner, winBanner, pausedBanner, startButton, retryButton, againButton;
+    Sprite goalHeartSprite, gameOverSprite, pickupSprite, titleSprite;
+    Sprite clearBanner, winBanner, pausedBanner, retryButton, againButton, storyButton, endlessButton, menuButton;
     Sprite[] barrierSprites;
 
     // Level 3
@@ -88,17 +144,16 @@ public class LevelManager : MonoBehaviour
     TMP_FontAsset font;
     Material textMaterial;
     HealthBar healthBar;
-    TextMeshProUGUI progressText, ammoText, bannerSub, overlayMessage;
-    GameObject ammoGroup, overlay, pauseImage;
+    TextMeshProUGUI progressText, ammoText, bannerSub, overlayMessage, pauseHint, lockHint;
+    GameObject ammoGroup, overlay, pauseGroup, menu;
     Image overlayImage, bannerImage, fader;
     CanvasGroup bannerGroup;
-    Button overlayButton;
-    Image overlayButtonImage;
-    System.Action overlayAction;
+    Image overlayButtonImage, overlayMenuButtonImage;
+    System.Action overlayAction, overlayMenuAction;
+    Image[] menuButtons;
+    int menuSelection;
+    float lockHintFlash;
     Coroutine shakeRoutine;
-    GameManager startScreen;
-    bool waitingForStartPanel;
-    bool autoPressStart;
 
     // Same colours as the title art.
     public static Color Pink = new Color32(254, 115, 164, 255);
@@ -154,107 +209,125 @@ public class LevelManager : MonoBehaviour
 
         background = FindAnyObjectByType<LoopingBackground>();
 
-        // The camera rig used to fly to the right; swords now fly at the player instead,
-        // which keeps everything on screen predictable.
+        // The camera rig used to fly to the right; swords now fly at the player instead.
         foreach (var mover in FindObjectsByType<CameraMovement>(FindObjectsSortMode.None)) mover.enabled = false;
 
-        // The old polling game-over panel is replaced by the new overlay.
+        // The scene's old panels and labels are replaced by this manager's menu and HUD.
         var oldGameOver = FindAnyObjectByType<GameOver>();
         if (oldGameOver != null && oldGameOver.gameOverPanel != null) oldGameOver.gameOverPanel.SetActive(false);
-
-        // The scene's score / high-score labels overlapped the heart; the HUD and end screens show these now.
         foreach (var sm in FindObjectsByType<ScoreManager>(FindObjectsSortMode.None))
             if (sm.scoreText != null) sm.scoreText.gameObject.SetActive(false);
         foreach (var hs in FindObjectsByType<HighScore>(FindObjectsSortMode.None))
             if (hs.highScoreText != null) hs.highScoreText.gameObject.SetActive(false);
         if (oldGameOver != null && oldGameOver.highScoreText != null) oldGameOver.highScoreText.gameObject.SetActive(false);
 
-        BuildUI();
-        ApplyBackground(0);
-        healthBar.Init(heartSprites);
-
         startScreen = FindAnyObjectByType<GameManager>();
+        if (startScreen != null && startScreen.startPanel != null) startScreen.startPanel.SetActive(false);
 
-        if (skipTitleOnLoad)
-        {
-            skipTitleOnLoad = false;
-            if (startScreen != null && startScreen.startPanel != null)
-            {
-                // Press the start panel's button for the player on the first frame
-                // (after the scene's GameManager.Start has paused time).
-                CurrentState = State.Title;
-                waitingForStartPanel = true;
-                autoPressStart = true;
-            }
-            else
-            {
-                StartCoroutine(BeginLevel(0));
-            }
-        }
-        else if (startScreen != null && startScreen.startPanel != null)
-        {
-            // The scene's own start panel is the title screen; wait for its Start button.
-            CurrentState = State.Title;
-            player.SetControllable(false);
-            waitingForStartPanel = true;
-        }
-        else
-        {
-            ShowTitle();
-        }
+        BuildUI();
+        ApplyLevelBackground(0);
+        healthBar.Init(heartSprites);
+        CurrentState = State.Menu;
+        player.SetControllable(false);
     }
 
     void Update()
     {
-        bool confirm = Input.GetKeyDown(KeyCode.Space) || Input.GetKeyDown(KeyCode.Return) || Input.GetKeyDown(KeyCode.KeypadEnter);
-
-        if (waitingForStartPanel)
+        if (!booted)
         {
-            if (autoPressStart)
-            {
-                autoPressStart = false;
-                startScreen.StartGame();
-            }
-            if (GameManager.gameStarted || (startScreen != null && startScreen.startPanel != null && !startScreen.startPanel.activeInHierarchy))
-            {
-                waitingForStartPanel = false;
-                Time.timeScale = 1f;
-                StartCoroutine(BeginLevel(0));
-            }
-            else if (confirm && startScreen != null)
-            {
-                startScreen.StartGame();
-            }
-            UpdateHud();
-            return;
+            // First frame: every scene Start() has run, so undo the scene GameManager's pause
+            // and start whatever was asked for (the menu, or a retry straight into a mode).
+            booted = true;
+            if (startScreen != null) startScreen.StartGame();
+            Time.timeScale = 1f;
+            var request = pendingStart;
+            pendingStart = StartRequest.Menu;
+            if (request == StartRequest.Story) StartStory();
+            else if (request == StartRequest.Endless && EndlessUnlocked) StartEndless();
+            else ShowMenu();
         }
+
+        bool confirm = Input.GetKeyDown(KeyCode.Space) || Input.GetKeyDown(KeyCode.Return) || Input.GetKeyDown(KeyCode.KeypadEnter);
 
         switch (CurrentState)
         {
-            case State.Title:
-                if (confirm && overlay.activeSelf) PressOverlayButton();
+            case State.Menu:
+                UpdateMenu(confirm);
                 break;
             case State.GameOver:
             case State.Victory:
-                if ((confirm || Input.GetKeyDown(KeyCode.R)) && overlay.activeSelf) PressOverlayButton();
+                if (!overlay.activeSelf) break;
+                if (confirm || Input.GetKeyDown(KeyCode.R)) PressOverlayButton();
+                else if (Input.GetKeyDown(KeyCode.Escape) || Input.GetKeyDown(KeyCode.M)) PressOverlayMenuButton();
                 break;
             case State.Intro:
             case State.Playing:
+            case State.LevelClear:
                 if (Input.GetKeyDown(KeyCode.Escape) || Input.GetKeyDown(KeyCode.P)) TogglePause();
+                else if (Paused && Input.GetKeyDown(KeyCode.M)) Restart(StartRequest.Menu);
                 break;
         }
 
         UpdateHud();
     }
 
-    // ------------------------------------------------------------------ flow
+    // ------------------------------------------------------------------ menu
 
-    void ShowTitle()
+    void ShowMenu()
     {
-        CurrentState = State.Title;
+        CurrentState = State.Menu;
         player.SetControllable(false);
-        ShowOverlay(startSprite, "move with W/S or the arrow keys",
-            startButton, () => { HideOverlay(); StartCoroutine(BeginLevel(0)); });
+        menuSelection = 0;
+        bool unlocked = EndlessUnlocked;
+        menuButtons[1].color = unlocked ? Color.white : new Color(1f, 1f, 1f, 0.35f);
+        lockHint.gameObject.SetActive(!unlocked);
+        menu.SetActive(true);
+    }
+
+    void UpdateMenu(bool confirm)
+    {
+        if (Input.GetKeyDown(KeyCode.UpArrow) || Input.GetKeyDown(KeyCode.W)) menuSelection = 0;
+        if (Input.GetKeyDown(KeyCode.DownArrow) || Input.GetKeyDown(KeyCode.S)) menuSelection = 1;
+        if (confirm) ChooseMenu(menuSelection);
+
+        // Selected button bobs gently.
+        for (int i = 0; i < menuButtons.Length; i++)
+        {
+            float s = i == menuSelection ? 1.08f + Mathf.Sin(Time.unscaledTime * 5f) * 0.03f : 1f;
+            menuButtons[i].transform.localScale = Vector3.one * s;
+        }
+
+        lockHintFlash = Mathf.MoveTowards(lockHintFlash, 0f, Time.unscaledDeltaTime * 2f);
+        lockHint.color = Color.Lerp(Color.white, Pink, 1f - lockHintFlash);
+        lockHint.transform.localScale = Vector3.one * (1f + lockHintFlash * 0.15f);
+    }
+
+    void ChooseMenu(int index)
+    {
+        menuSelection = index;
+        if (index == 0)
+        {
+            menu.SetActive(false);
+            StartStory();
+        }
+        else if (EndlessUnlocked)
+        {
+            menu.SetActive(false);
+            StartEndless();
+        }
+        else
+        {
+            lockHintFlash = 1f;
+        }
+    }
+
+    // ------------------------------------------------------------------ story
+
+    void StartStory()
+    {
+        CurrentMode = Mode.Story;
+        TotalDodged = 0;
+        StartCoroutine(BeginLevel(0));
     }
 
     IEnumerator BeginLevel(int index)
@@ -264,7 +337,7 @@ public class LevelManager : MonoBehaviour
         SwordsPassed = 0;
         Ammo = 0;
 
-        ApplyBackground(index);
+        ApplyLevelBackground(index);
         player.ResetForLevel();
         player.SetControllable(true);
 
@@ -292,12 +365,109 @@ public class LevelManager : MonoBehaviour
 
         yield return Fade(0f, 1f, 0.4f);
         ClearProjectiles();
-        ApplyBackground(LevelIndex + 1);
+        ApplyLevelBackground(LevelIndex + 1);
         player.ResetForLevel();
         yield return Fade(1f, 0f, 0.4f);
 
         StartCoroutine(BeginLevel(LevelIndex + 1));
     }
+
+    IEnumerator VictoryRoutine()
+    {
+        CurrentState = State.Victory;
+        spawner.Stop();
+        player.SetControllable(false);
+        if (goalHeart != null) goalHeart.Celebrate();
+
+        bool newlyUnlocked = PlayerPrefs.GetInt(EndlessUnlockedKey, 0) == 0;
+        PlayerPrefs.SetInt(EndlessUnlockedKey, 1);
+        PlayerPrefs.Save();
+
+        // The heart is whole again.
+        while (Damage > 0)
+        {
+            Damage--;
+            healthBar.SetStage(Damage);
+            yield return new WaitForSeconds(0.35f);
+        }
+        yield return new WaitForSeconds(1.2f);
+
+        int best = GameOver.SaveHighScore(TotalDodged);
+        string message = TotalDodged + " swords   best " + best;
+        if (newlyUnlocked) message += "\nendless unlocked";
+        ShowOverlay(winBanner, message, againButton, () => Restart(StartRequest.Story));
+    }
+
+    // ------------------------------------------------------------------ endless
+
+    void StartEndless()
+    {
+        CurrentMode = Mode.Endless;
+        TotalDodged = 0;
+        StartCoroutine(BeginEndless());
+    }
+
+    IEnumerator BeginEndless()
+    {
+        CurrentState = State.Intro;
+        endlessStage = 0;
+        endlessSkyIndex = 0;
+        dodgedThisSky = 0;
+        ConfigureEndless(0);
+
+        var sky = endlessSkies[0];
+        SetParallax(sky.parallax, sky.parallaxSpeeds);
+        player.ResetForLevel();
+        player.SetControllable(true);
+
+        yield return ShowBanner(LoadSprite(endlessLevel.banner), "", 1.6f);
+
+        CurrentState = State.Playing;
+        spawner.StartWave(endlessLevel);
+    }
+
+    /// <summary>Each sky change makes Endless a little faster and busier.</summary>
+    void ConfigureEndless(int stage)
+    {
+        endlessLevel.spawnInterval = Mathf.Max(0.38f, 0.85f * Mathf.Pow(0.9f, stage));
+        endlessLevel.swordSpeed = Mathf.Min(15f, 9f + 0.75f * stage);
+        endlessLevel.diagonalChance = Mathf.Min(0.6f, 0.2f * stage);
+    }
+
+    IEnumerator ChangeSky()
+    {
+        changingSky = true;
+        dodgedThisSky = 0;
+        endlessStage++;
+        ConfigureEndless(endlessStage); // the spawner reads these settings live
+
+        if (healBetweenLevels && Damage > 0)
+        {
+            Damage--;
+            healthBar.SetStage(Damage);
+        }
+
+        int next = (endlessSkyIndex + 1) % endlessSkies.Length;
+        var sky = endlessSkies[next];
+        var wipeSprite = LoadSprite(sky.wipe);
+        if (wipeSprite != null)
+        {
+            CloudWipe.Play(wipeSprite, ViewRect, skyChangeSeconds, () =>
+            {
+                SetParallax(sky.parallax, sky.parallaxSpeeds);
+                if (CurrentState == State.GameOver && parallax != null) parallax.speedMultiplier = 0f;
+            });
+            yield return new WaitForSeconds(skyChangeSeconds);
+        }
+        else
+        {
+            SetParallax(sky.parallax, sky.parallaxSpeeds);
+        }
+        endlessSkyIndex = next;
+        changingSky = false;
+    }
+
+    // ------------------------------------------------------------------ shared flow
 
     IEnumerator GameOverRoutine()
     {
@@ -310,36 +480,33 @@ public class LevelManager : MonoBehaviour
 
         yield return new WaitForSeconds(1.8f);
 
-        int best = GameOver.SaveHighScore(TotalDodged);
-        ShowOverlay(gameOverSprite, TotalDodged + " swords   best " + best,
-            retryButton, () => Restart(true));
-    }
-
-    IEnumerator VictoryRoutine()
-    {
-        CurrentState = State.Victory;
-        spawner.Stop();
-        player.SetControllable(false);
-        if (goalHeart != null) goalHeart.Celebrate();
-
-        // The heart is whole again.
-        while (Damage > 0)
+        int best;
+        StartRequest retry;
+        if (CurrentMode == Mode.Endless)
         {
-            Damage--;
-            healthBar.SetStage(Damage);
-            yield return new WaitForSeconds(0.35f);
+            best = Mathf.Max(TotalDodged, PlayerPrefs.GetInt(EndlessBestKey, 0));
+            PlayerPrefs.SetInt(EndlessBestKey, best);
+            PlayerPrefs.Save();
+            retry = StartRequest.Endless;
         }
-        yield return new WaitForSeconds(1.2f);
-
-        int best = GameOver.SaveHighScore(TotalDodged);
-        ShowOverlay(winBanner, TotalDodged + " swords   best " + best,
-            againButton, () => Restart(false));
+        else
+        {
+            best = GameOver.SaveHighScore(TotalDodged);
+            retry = StartRequest.Story;
+        }
+        ShowOverlay(gameOverSprite, TotalDodged + " swords   best " + best, retryButton, () => Restart(retry));
     }
 
-    public void Restart(bool skipTitle)
+    /// <summary>Kept for the scene's old Restart button: retries the current mode.</summary>
+    public void Restart(bool sameMode)
+    {
+        Restart(!sameMode ? StartRequest.Menu : CurrentMode == Mode.Endless ? StartRequest.Endless : StartRequest.Story);
+    }
+
+    void Restart(StartRequest request)
     {
         Time.timeScale = 1f;
-        skipTitleOnLoad = skipTitle;
+        pendingStart = request;
         GameManager.gameStarted = false;
         SceneManager.LoadScene(SceneManager.GetActiveScene().buildIndex);
     }
@@ -348,7 +515,7 @@ public class LevelManager : MonoBehaviour
     {
         Paused = !Paused;
         Time.timeScale = Paused ? 0f : 1f;
-        pauseImage.SetActive(Paused);
+        pauseGroup.SetActive(Paused);
     }
 
     // ------------------------------------------------------------------ gameplay events
@@ -379,8 +546,15 @@ public class LevelManager : MonoBehaviour
     {
         if (CurrentState != State.Playing) return;
         if (dodged) TotalDodged++;
-        if (Level.barrierLevel) return;
 
+        if (CurrentMode == Mode.Endless)
+        {
+            if (dodged) dodgedThisSky++;
+            if (dodgedThisSky >= swordsPerSky && !changingSky) StartCoroutine(ChangeSky());
+            return;
+        }
+
+        if (Level.barrierLevel) return;
         SwordsPassed++;
         if (SwordsPassed >= Level.swordCount && spawner.Finished)
             StartCoroutine(LevelCleared());
@@ -451,6 +625,7 @@ public class LevelManager : MonoBehaviour
 
     public static Sprite LoadSprite(string name)
     {
+        if (string.IsNullOrEmpty(name)) return null;
         var s = Resources.Load<Sprite>("Hayu/" + name);
         if (s == null) Debug.LogWarning("Hayu: missing sprite Resources/Hayu/" + name);
         return s;
@@ -461,55 +636,65 @@ public class LevelManager : MonoBehaviour
         heartSprites = new Sprite[5];
         for (int i = 0; i < heartSprites.Length; i++) heartSprites[i] = LoadSprite("heart_" + i);
         goalHeartSprite = LoadSprite("heart_goal");
-        startSprite = LoadSprite("startgame");
         gameOverSprite = LoadSprite("gameover");
+        titleSprite = LoadSprite("title");
         clearBanner = LoadSprite("banner_clear");
         winBanner = LoadSprite("banner_win");
         pausedBanner = LoadSprite("banner_paused");
-        startButton = LoadSprite("button_start");
         retryButton = LoadSprite("button_retry");
         againButton = LoadSprite("button_again");
+        storyButton = LoadSprite("button_story");
+        endlessButton = LoadSprite("button_endless");
+        menuButton = LoadSprite("button_menu");
         pickupSprite = LoadSprite("sword_pickup");
         barrierSprites = new[] { LoadSprite("barrier_0"), LoadSprite("barrier_1"), LoadSprite("barrier_2") };
     }
 
-    void ApplyBackground(int index)
+    void ApplyLevelBackground(int index)
     {
         if (index >= levels.Length) return;
         var l = levels[index];
+        SetParallax(l.parallax, l.parallaxSpeeds);
 
-        bool wantParallax = !string.IsNullOrEmpty(l.parallax);
-        if (parallax != null && parallaxName != l.parallax)
-        {
-            Destroy(parallax.gameObject);
-            parallax = null;
-        }
-        if (wantParallax && parallax == null)
-        {
-            var layers = new System.Collections.Generic.List<Sprite>();
-            for (int i = 0; ; i++)
-            {
-                var s = Resources.Load<Sprite>("Hayu/" + l.parallax + "_" + i);
-                if (s == null) break;
-                layers.Add(s);
-            }
-            if (layers.Count > 0)
-            {
-                var speeds = l.parallaxSpeeds != null && l.parallaxSpeeds.Length > 0 ? l.parallaxSpeeds : new[] { 0f, 0.5f, 1.5f };
-                parallax = ParallaxBackground.Create(layers.ToArray(), speeds, camStartPos, ViewRect.height);
-                parallaxName = l.parallax;
-            }
-        }
-
-        if (background == null) return;
-        // The single looping quad is hidden while the layered background is showing.
-        var quad = background.GetComponent<Renderer>();
-        if (quad != null) quad.enabled = parallax == null;
+        if (background == null || !string.IsNullOrEmpty(l.parallax)) return;
         background.backgroundSpeed = l.backgroundSpeed;
         if (!string.IsNullOrEmpty(l.background))
         {
             var tex = Resources.Load<Texture2D>("Hayu/" + l.background);
             if (tex != null) background.SetTexture(tex);
+        }
+    }
+
+    /// <summary>Show a layered parallax sky (or none, to fall back to the scene's looping quad).</summary>
+    void SetParallax(string name, float[] speeds)
+    {
+        if (parallax != null && parallaxName != name)
+        {
+            Destroy(parallax.gameObject);
+            parallax = null;
+        }
+        if (!string.IsNullOrEmpty(name) && parallax == null)
+        {
+            var layers = new List<Sprite>();
+            for (int i = 0; ; i++)
+            {
+                var s = Resources.Load<Sprite>("Hayu/" + name + "_" + i);
+                if (s == null) break;
+                layers.Add(s);
+            }
+            if (layers.Count > 0)
+            {
+                if (speeds == null || speeds.Length == 0) speeds = new[] { 0f, 0.5f, 1.5f };
+                parallax = ParallaxBackground.Create(layers.ToArray(), speeds, camStartPos, ViewRect.height);
+                parallaxName = name;
+            }
+        }
+
+        // The scene's single looping quad is hidden while a layered sky is showing.
+        if (background != null)
+        {
+            var quad = background.GetComponent<Renderer>();
+            if (quad != null) quad.enabled = parallax == null;
         }
     }
 
@@ -533,7 +718,6 @@ public class LevelManager : MonoBehaviour
         cam.transform.localPosition = camBaseLocalPos;
         shakeRoutine = null;
     }
-
 
     // ------------------------------------------------------------------ UI
 
@@ -594,29 +778,42 @@ public class LevelManager : MonoBehaviour
         bannerImage = CreateImage(bannerGo.transform, "Title", null, new Vector2(0.5f, 0.5f), new Vector2(0f, 30f));
         bannerSub = CreateText(bannerGo.transform, "Hint", 40, new Vector2(0.5f, 0.5f), new Vector2(0f, -70f), new Vector2(1600f, 60f));
 
-        pauseImage = CreateImage(root, "Paused", pausedBanner, new Vector2(0.5f, 0.5f), Vector2.zero).gameObject;
-        SetPixelSize(pauseImage.GetComponent<Image>(), pausedBanner);
-        pauseImage.SetActive(false);
+        // Pause
+        pauseGroup = new GameObject("Paused", typeof(RectTransform));
+        pauseGroup.transform.SetParent(root, false);
+        var pauseImage = CreateImage(pauseGroup.transform, "Title", pausedBanner, new Vector2(0.5f, 0.5f), Vector2.zero);
+        SetPixelSize(pauseImage, pausedBanner);
+        pauseHint = CreateText(pauseGroup.transform, "Hint", 34, new Vector2(0.5f, 0.5f), new Vector2(0f, -90f), new Vector2(1000f, 50f));
+        pauseHint.text = "M for menu";
+        pauseGroup.SetActive(false);
 
-        // Overlay (title / game over / victory)
+        // Menu
+        menu = new GameObject("Menu", typeof(RectTransform), typeof(Image));
+        menu.transform.SetParent(root, false);
+        Stretch((RectTransform)menu.transform);
+        var menuBg = menu.GetComponent<Image>();
+        menuBg.color = new Color(0.08f, 0.02f, 0.05f, 0.25f);
+        menuBg.raycastTarget = false;
+        var title = CreateImage(menu.transform, "Title", titleSprite, new Vector2(0.5f, 0.5f), new Vector2(0f, 190f));
+        SetPixelSize(title, titleSprite, 20f);
+        menuButtons = new[]
+        {
+            CreateButton(menu.transform, "Story", storyButton, new Vector2(0f, -110f), 9f, () => ChooseMenu(0)),
+            CreateButton(menu.transform, "Endless", endlessButton, new Vector2(0f, -230f), 9f, () => ChooseMenu(1)),
+        };
+        lockHint = CreateText(menu.transform, "Locked", 32, new Vector2(0.5f, 0.5f), new Vector2(0f, -305f), new Vector2(1000f, 50f));
+        lockHint.text = "finish story to unlock";
+        menu.SetActive(false);
+
+        // Overlay (game over / victory)
         overlay = new GameObject("Overlay", typeof(RectTransform), typeof(Image));
         overlay.transform.SetParent(root, false);
         Stretch((RectTransform)overlay.transform);
         overlay.GetComponent<Image>().color = new Color(0.08f, 0.02f, 0.05f, 0.6f);
-
-        overlayImage = CreateImage(overlay.transform, "Picture", null, new Vector2(0.5f, 0.5f), new Vector2(0f, 130f));
-        overlayMessage = CreateText(overlay.transform, "Message", 40, new Vector2(0.5f, 0.5f), new Vector2(0f, -70f), new Vector2(1500f, 60f));
-
-        overlayButtonImage = CreateImage(overlay.transform, "Button", null, new Vector2(0.5f, 0.5f), new Vector2(0f, -210f));
-        overlayButtonImage.raycastTarget = true;
-        overlayButton = overlayButtonImage.gameObject.AddComponent<Button>();
-        var colors = overlayButton.colors;
-        colors.normalColor = Color.white;
-        colors.highlightedColor = new Color(1f, 0.85f, 0.9f);
-        colors.pressedColor = new Color(0.8f, 0.7f, 0.75f);
-        colors.selectedColor = Color.white;
-        overlayButton.colors = colors;
-        overlayButton.onClick.AddListener(PressOverlayButton);
+        overlayImage = CreateImage(overlay.transform, "Picture", null, new Vector2(0.5f, 0.5f), new Vector2(0f, 150f));
+        overlayMessage = CreateText(overlay.transform, "Message", 40, new Vector2(0.5f, 0.5f), new Vector2(0f, -65f), new Vector2(1500f, 120f));
+        overlayButtonImage = CreateButton(overlay.transform, "Button", null, new Vector2(0f, -190f), 7f, PressOverlayButton);
+        overlayMenuButtonImage = CreateButton(overlay.transform, "Menu", menuButton, new Vector2(0f, -290f), 5f, PressOverlayMenuButton);
         overlay.SetActive(false);
 
         // Full-screen fader for level transitions
@@ -645,12 +842,15 @@ public class LevelManager : MonoBehaviour
     void UpdateHud()
     {
         if (progressText == null) return;
-        bool inGame = CurrentState != State.Title;
+        bool inGame = CurrentState != State.Menu;
         healthBar.gameObject.SetActive(inGame);
 
         string progress = "";
-        if (inGame && !Level.barrierLevel && CurrentState != State.GameOver)
-            progress = Mathf.Min(SwordsPassed, Level.swordCount) + " / " + Level.swordCount;
+        if (inGame && CurrentState != State.GameOver)
+        {
+            if (CurrentMode == Mode.Endless) progress = TotalDodged.ToString();
+            else if (!Level.barrierLevel) progress = Mathf.Min(SwordsPassed, Level.swordCount) + " / " + Level.swordCount;
+        }
         progressText.text = progress;
 
         bool showAmmo = inGame && Level.barrierLevel && barrier != null && !barrier.IsBroken && CurrentState == State.Playing;
@@ -672,15 +872,21 @@ public class LevelManager : MonoBehaviour
         overlayButtonImage.sprite = button;
         SetPixelSize(overlayButtonImage, button, 7f);
         overlayAction = action;
+        overlayMenuAction = () => Restart(StartRequest.Menu);
         overlay.SetActive(true);
     }
-
-    void HideOverlay() => overlay.SetActive(false);
 
     void PressOverlayButton()
     {
         var a = overlayAction;
         overlayAction = null;
+        a?.Invoke();
+    }
+
+    void PressOverlayMenuButton()
+    {
+        var a = overlayMenuAction;
+        overlayMenuAction = null;
         a?.Invoke();
     }
 
@@ -752,6 +958,23 @@ public class LevelManager : MonoBehaviour
         img.sprite = sprite;
         img.preserveAspect = true;
         img.raycastTarget = false;
+        return img;
+    }
+
+    /// <summary>A clickable pixel-art image (works with mouse and touch).</summary>
+    static Image CreateButton(Transform parent, string name, Sprite sprite, Vector2 pos, float pixelScale, UnityEngine.Events.UnityAction onClick)
+    {
+        var img = CreateImage(parent, name, sprite, new Vector2(0.5f, 0.5f), pos);
+        SetPixelSize(img, sprite, pixelScale);
+        img.raycastTarget = true;
+        var button = img.gameObject.AddComponent<Button>();
+        var colors = button.colors;
+        colors.normalColor = Color.white;
+        colors.highlightedColor = new Color(1f, 0.85f, 0.9f);
+        colors.pressedColor = new Color(0.8f, 0.7f, 0.75f);
+        colors.selectedColor = Color.white;
+        button.colors = colors;
+        button.onClick.AddListener(onClick);
         return img;
     }
 
